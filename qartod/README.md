@@ -29,7 +29,7 @@ folders are git-ignored.
 | Instrument | Batch scripts | Notebooks |
 |------------|---------------|-----------|
 | ADCP  | – | `ADCP`, `ADCP_QC`, `Sidelobe_example` |
-| CTDBP | `ctdbp_download.py`, `ctdbp_qartod.py`, `ctdbp_statistics.py`, `harvest_ctdbp.py` | `CTDBP`, `CTDBP_cleaned`, `Flatline_test` |
+| CTDBP | `ctdbp_download.py`, `ctdbp_qartod.py`, `ctdbp_statistics.py` | `CTDBP`, `CTDBP_cleaned`, `Flatline_test` |
 | CTDMO | `ctdmo_download.py`, `ctdmo_qartod.py`, `ctdmo_statistics.py`, `blowdown_detection.py` | – |
 | DOSTA | `dosta_download.py`, `dosta_qartod.py`, `blowdown.py`, `sampling_lookup.py` | `DOSTA` |
 | FDCHP | – | `FDCHP` |
@@ -56,9 +56,26 @@ python <inst>_statistics.py --batch refdes_list.txt  # validate flag rates
 ```
 
 **Run CTDMO first.** `ctdmo_qartod.py` detects mooring blowdown events and
-writes `{refdes}.blowdowns.csv` files. DOSTA (via `blowdown.py`) and
-`scripts/ooi_blowdown_flag.py` reuse them to mask the same windows on other
-instruments. If those files don't exist yet, pass `--skip-blowdown`.
+always writes `{refdes}.blowdowns.csv`, even when there are no events (the
+file is then empty). DOSTA (via `blowdown.py`) and `scripts/ooi_blowdown_flag.py`
+reuse these files to mask the same windows on other instruments. If an
+instrument has a co-located CTDMO but that CTDMO has no blowdown file, the run
+fails for that refdes rather than silently skipping the masking. Pass
+`--skip-blowdown` to DOSTA to run without masking.
+
+**Lookup table naming.** In both lookup CSVs, `parameters["inp"]` is the
+stream-native OOINet variable name (e.g. `ctdmo_seawater_temperature`,
+`practical_salinity`). Climatology table files are named after the dataset
+parameter instead: `climatology_tables/{refdes}-{dataset parameter}.csv`
+(e.g. `...-sea_water_practical_salinity.csv`), and `climatologyTable` must
+point at that exact file.
+
+**Re-runs.** A refdes is skipped only if `{RESULTS_ROOT}/completed/{refdes}.done`
+exists, which is written after its lookup CSVs are saved. A run that fails
+partway is retried on the next run. `--force` reprocesses regardless.
+
+**Statistics** are computed on full-resolution, per-stream data on purpose,
+even where thresholds come from resampled data (CTDBP: 3-hour medians).
 
 The scripts were developed on the OOI JupyterHub and use hard-coded paths
 under `~`:

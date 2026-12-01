@@ -278,7 +278,9 @@ def upsert_csv(csv_path, new_rows_df, key_cols):
         for i, nkey in enumerate(new_keys):
             match_idx = existing_keys[existing_keys == nkey].index
             if len(match_idx):
-                updated.iloc[match_idx[0]] = new_rows_reset.iloc[i]
+                # Overwrite the LAST match: the de-dup pass below keeps the last
+                # occurrence of each key, so this run's row must be the one kept.
+                updated.iloc[match_idx[-1]] = new_rows_reset.iloc[i]
                 n_replaced += 1
             else:
                 updated    = pd.concat([updated, new_rows_reset.iloc[[i]]], ignore_index=True)
@@ -301,6 +303,16 @@ def upsert_csv(csv_path, new_rows_df, key_cols):
         print(f"  {os.path.basename(csv_path)}: created new file with {len(new_rows_df)} row(s).")
 
     updated.to_csv(csv_path, index=False)
+
+
+def completion_marker(refdes):
+    """Path of the marker written only after a refdes's lookup CSVs are saved."""
+    return os.path.join(make_dirs(RESULTS_ROOT, "completed"), f"{refdes}.done")
+
+
+def mark_complete(refdes):
+    with open(completion_marker(refdes), "w") as f:
+        f.write(pd.Timestamp.now(tz="UTC").isoformat(timespec="seconds") + "\n")
 
 
 def save_figure(fig, path):
@@ -396,6 +408,19 @@ def plot_climatology(data, var, clm_table_str, fail_span, zinp):
 def process_refdes(refdes, force=False, expanded=False, skip_blowdown=False):
     """Run the full QARTOD pipeline for one reference designator."""
     site, node, sensor = refdes.split("-", 2)
+    gr_fig_dir  = make_dirs(RESULTS_ROOT, "gross_range", "figures")
+    clm_fig_dir = make_dirs(RESULTS_ROOT, "climatology", "figures")
+
+    # Skip check — a refdes counts as done only once its lookup CSVs were saved
+    # (figures are written earlier, so they don't prove the run finished).
+    # Done before the M2M lookups below so skipped refdes cost no network calls.
+    marker = completion_marker(refdes)
+    if os.path.exists(marker) and not force:
+        print(f"  Skipping {refdes} — already completed. Use --force to reprocess.")
+        return "skipped"
+    if os.path.exists(marker):
+        os.remove(marker)
+
     streams = get_streams(refdes)
     if not streams:
         raise ValueError(f"No streams found for {refdes} via M2M.get_datastreams.")
@@ -404,17 +429,6 @@ def process_refdes(refdes, force=False, expanded=False, skip_blowdown=False):
     # Resolve which stream-native particleKey actually corresponds to each
     # CF parameter, per stream, from real M2M metadata (not a guess).
     native_map = get_stream_native_map(refdes)
-
-    # Skip check — based on figures already existing for this refdes
-    gr_fig_dir  = make_dirs(RESULTS_ROOT, "gross_range", "figures")
-    clm_fig_dir = make_dirs(RESULTS_ROOT, "climatology", "figures")
-    already_done = (
-        any(f.startswith(refdes) for f in os.listdir(gr_fig_dir)) and
-        any(f.startswith(refdes) for f in os.listdir(clm_fig_dir))
-    )
-    if already_done and not force:
-        print(f"  Skipping {refdes} — figures already exist. Use --force to reprocess.")
-        return "skipped"
 
     # ── Load ──────────────────────────────────────────────────────────────────
     nc_path = os.path.join(DOWNLOAD_DIR, f"{refdes}.nc")
@@ -612,6 +626,7 @@ def process_refdes(refdes, force=False, expanded=False, skip_blowdown=False):
         upsert_csv(CLM_CSV, clm_rows, CLM_KEY_COLS)
 
     data.close()
+    mark_complete(refdes)
     return "done"
 
 

@@ -21,7 +21,7 @@ Output
     {RESULTS_ROOT}/gross_range/figures/{refdes}.{parameter}.png
     {RESULTS_ROOT}/climatology/figures/{refdes}.{parameter}.png
     {CLM_TABLE_DIR}/{refdes}-sea_water_temperature.csv
-    {CLM_TABLE_DIR}/{refdes}-practical_salinity.csv
+    {CLM_TABLE_DIR}/{refdes}-sea_water_practical_salinity.csv
     {GR_CSV}   (upserted in place)
     {CLM_CSV}  (upserted in place)
 """
@@ -76,7 +76,7 @@ RESULTS_ROOT = os.path.join(os.path.expanduser("~"), "QARTOD", "CTDMO", "results
 DATE_START   = "2014-01-01T00:00:00"
 DATE_END     = "2024-01-01T00:00:00"
 
-_QARTOD_REPO  = os.path.join(os.path.expanduser("~"), "qartod_tables")
+_QARTOD_REPO  = os.path.join(os.path.expanduser("~"), "code", "qc-lookup", "qartod", "ctdmo")
 GR_CSV        = os.path.join(_QARTOD_REPO, "ctdmo_qartod_gross_range_test_values.csv")
 CLM_CSV       = os.path.join(_QARTOD_REPO, "ctdmo_qartod_climatology_test_values.csv")
 CLM_TABLE_DIR = os.path.join(_QARTOD_REPO, "climatology_tables")
@@ -104,7 +104,11 @@ STREAM_VARIABLES = [
     ["ctdmo_seawater_conductivity", "ctdmo_seawater_temperature", "ctdmo_seawater_pressure", "practical_salinity"],
 ]
 
-CLM_LONG_PARAM_NAMES = ["sea_water_temperature", "practical_salinity"]
+# Climatology table files are named {refdes}-{dataset parameter name}.csv, and
+# the climatologyTable column must point at that file. These are the dataset
+# (CF) names, NOT the stream-native "inp" names, and are kept in the same order
+# as the parameters passed to process_climatology (temperature, salinity).
+CLM_LONG_PARAM_NAMES = TEST_PARAMETERS[1:4:2]
 GR_KEY_COLS  = ["subsite", "node", "sensor", "stream", "parameters"]
 CLM_KEY_COLS = ["subsite", "node", "sensor", "stream", "parameters"]
 
@@ -144,7 +148,7 @@ REFDES_OVERRIDES = {
         {"type": "nan",   "var": "sea_water_temperature",        "cond": "(data['sea_water_temperature'] < 0) | (data['sea_water_temperature'] > 20)"},
     ],
     "GI01SUMO-RII11-02-CTDMOQ014": [{"type": "where", "cond": "data.deployment != 2"}],
-    "GI01SUMO-RII11-02-CTDMOQ16":  [{"type": "where", "cond": "data.deployment != 2"}],
+    "GI01SUMO-RII11-02-CTDMOQ016": [{"type": "where", "cond": "data.deployment != 2"}],
     "GI03FLMA-RI000-00-CTDMOH700": [{"type": "where", "cond": "data.deployment != 2"}],
     "GP02HYPM-RIM01-02-CTDMOG039": [{"type": "where", "cond": "data.deployment != 1"}],
     "GP03FLMA-RIM01-02-CTDMOG048": [{"type": "where", "cond": "(data.time <= pd.to_datetime('2015-05')) | (data.time >= pd.to_datetime('2015-07'))"}],
@@ -242,34 +246,77 @@ def round_clm_table(csv_str, n=4):
     return df.to_csv()
 
 
+def _row_identity_key(df, key_cols):
+    """
+    Build a stable per-row identity key for upsert matching.
+
+    For the 'parameters' column only 'inp' is used, not the full stringified
+    dict: 'tinp'/'zinp' are test configuration that can legitimately change
+    between runs, and quoting/ordering differences in the stringified dict
+    would otherwise turn an update into a duplicate row.
+    """
+    def extract_inp(v):
+        d = v if isinstance(v, dict) else None
+        if d is None:
+            try:
+                parsed = ast.literal_eval(v)
+                d = parsed if isinstance(parsed, dict) else None
+            except (ValueError, SyntaxError, TypeError):
+                d = None
+        return str(d["inp"]) if d and "inp" in d else str(v)
+
+    parts = []
+    for col in key_cols:
+        parts.append(df[col].apply(extract_inp) if col == "parameters" else df[col].astype(str))
+    return pd.concat(parts, axis=1).agg("|".join, axis=1)
+
+
 def upsert_csv(csv_path, new_rows_df, key_cols):
     """Overwrite matched rows in place; append unmatched rows at the end."""
-    def make_key(df):
-        return df[key_cols].astype(str).agg("|".join, axis=1)
-
     new_rows_reset = new_rows_df.reset_index(drop=True)
-    new_keys       = make_key(new_rows_reset)
+    new_keys       = _row_identity_key(new_rows_reset, key_cols)
 
     if os.path.exists(csv_path):
-        existing      = pd.read_csv(csv_path)
-        existing_keys = make_key(existing).reset_index(drop=True)
+        existing      = pd.read_csv(csv_path, dtype=str, keep_default_na=False)
+        existing_keys = _row_identity_key(existing, key_cols).reset_index(drop=True)
         updated       = existing.copy()
         n_replaced = n_appended = 0
         for i, nkey in enumerate(new_keys):
             match_idx = existing_keys[existing_keys == nkey].index
             if len(match_idx):
-                updated.iloc[match_idx[0]] = new_rows_reset.iloc[i]
+                # Overwrite the LAST match: the de-dup pass below keeps the last
+                # occurrence of each key, so this run's row must be the one kept.
+                updated.iloc[match_idx[-1]] = new_rows_reset.iloc[i]
                 n_replaced += 1
             else:
                 updated    = pd.concat([updated, new_rows_reset.iloc[[i]]], ignore_index=True)
                 n_appended += 1
         print(f"  {os.path.basename(csv_path)}: updated {n_replaced} row(s) in place, "
               f"appended {n_appended} new row(s).")
+
+        # Collapse any rows that already share an identity key (left over from
+        # the old full-dict key), keeping the last -- this run's -- occurrence.
+        updated_keys = _row_identity_key(updated, key_cols)
+        dupe_mask = updated_keys.duplicated(keep="last")
+        if dupe_mask.any():
+            print(f"  {os.path.basename(csv_path)}: dropping {int(dupe_mask.sum())} stale "
+                  f"duplicate row(s) sharing an identity key with a newer row.")
+            updated = updated[~dupe_mask].reset_index(drop=True)
     else:
         updated = new_rows_df.copy()
         print(f"  {os.path.basename(csv_path)}: created new file with {len(new_rows_df)} row(s).")
 
     updated.to_csv(csv_path, index=False)
+
+
+def completion_marker(refdes):
+    """Path of the marker written only after a refdes's lookup CSVs are saved."""
+    return os.path.join(make_dirs(RESULTS_ROOT, "completed"), f"{refdes}.done")
+
+
+def mark_complete(refdes):
+    with open(completion_marker(refdes), "w") as f:
+        f.write(pd.Timestamp.now(tz="UTC").isoformat(timespec="seconds") + "\n")
 
 
 def save_figure(fig, path):
@@ -353,13 +400,14 @@ def process_refdes(refdes, force=False, expanded=False):
     clm_fig_dir = make_dirs(RESULTS_ROOT, "climatology", "figures")
     blowdown_dir  = make_dirs(RESULTS_ROOT, "blowdowns")
 
-    already_done = (
-        any(f.startswith(refdes) for f in os.listdir(gr_fig_dir)) and
-        any(f.startswith(refdes) for f in os.listdir(clm_fig_dir))
-    )
-    if already_done and not force:
-        print(f"  Skipping {refdes} — figures already exist. Use --force to reprocess.")
+    # Skip check — a refdes counts as done only once its lookup CSVs were saved
+    # (figures are written earlier, so they don't prove the run finished).
+    marker = completion_marker(refdes)
+    if os.path.exists(marker) and not force:
+        print(f"  Skipping {refdes} — already completed. Use --force to reprocess.")
         return "skipped"
+    if os.path.exists(marker):
+        os.remove(marker)
 
     # ── Load ──────────────────────────────────────────────────────────────────
     nc_path = os.path.join(DOWNLOAD_DIR, f"{refdes}.nc")
@@ -438,11 +486,12 @@ def process_refdes(refdes, force=False, expanded=False):
         print(f"  Blowdowns: {len(blowdown_events)} events, {n_blowdown:,} samples "
               f"({100 * n_blowdown / data.dims['time']:.1f}%) flagged and excluded")
 
-        # Save blowdown event table
-        if not blowdown_events.empty:
-            bd_path = os.path.join(blowdown_dir, f"{refdes}.blowdowns.csv")
-            blowdown_events.to_csv(bd_path, index=False)
-            print(f"  Blowdown events saved to: {bd_path}")
+        # Save blowdown event table -- always, even with zero events, so
+        # downstream instruments (blowdown.py, ooi_blowdown_flag.py) can tell
+        # "CTDMO checked, no blowdowns" apart from "CTDMO never processed".
+        bd_path = os.path.join(blowdown_dir, f"{refdes}.blowdowns.csv")
+        blowdown_events.to_csv(bd_path, index=False)
+        print(f"  Blowdown events ({len(blowdown_events)}) saved to: {bd_path}")
     else:
         print("  WARNING: no pressure variable found — skipping blowdown detection.")
 
@@ -459,7 +508,8 @@ def process_refdes(refdes, force=False, expanded=False):
     limits = [[0, 9], [-5, 35], plimit, [0, 42]]
 
     gr_lookup = process_gross_range(data, TEST_PARAMETERS, limits,
-                                    site=site, node=node, sensor=sensor)
+                                    site=site, node=node, sensor=sensor,
+                                    expanded=expanded)
     gr_lookup["qcConfig"] = gr_lookup["qcConfig"].apply(round_gr_qcconfig)
 
     # Override pressure suspect span from deployment depths
@@ -492,8 +542,8 @@ def process_refdes(refdes, force=False, expanded=False):
     for num, stream in enumerate(streams):
         for j, cf_name in enumerate(TEST_PARAMETERS):
             row              = gr_template.loc[cf_name].copy()
-            row["parameter"] = {"inp": variables[num][j]}
-            row["stream"]    = stream
+            row["parameters"] = {"inp": variables[num][j]}
+            row["stream"]     = stream
             gr_rows_list.append(row)
     gr_lookup = pd.DataFrame(gr_rows_list).reset_index(drop=True)
     gr_lookup["source"] = get_source_string(refdes)
@@ -506,9 +556,11 @@ def process_refdes(refdes, force=False, expanded=False):
     clm_table = [round_clm_table(t) for t in clm_table]
 
     # Generate figures before stream replication
+    clm_fail_spans = dict(zip(TEST_PARAMETERS[1:4:2], limits[1:4:2]))
     for index in clm_lookup.index:
         parameter = clm_lookup.loc[index, "parameters"]["inp"]
-        fig, ax   = plot_climatology(data, parameter, clm_table[index % len(clm_table)], fail_span=[-5, 35])
+        fig, ax   = plot_climatology(data, parameter, clm_table[index % len(clm_table)],
+                                     fail_span=clm_fail_spans[parameter])
         ax.set_title(f"{refdes} — {parameter}")
         save_figure(fig, os.path.join(clm_fig_dir, f"{refdes}.{parameter}.png"))
 
@@ -520,6 +572,7 @@ def process_refdes(refdes, force=False, expanded=False):
             row               = clm_template.loc[cf_name].copy()
             row["parameters"] = {"inp": variables[num][j], "tinp": "time", "zinp": "None"}
             row["stream"]     = stream
+            row["dataset_parameter"] = cf_name   # selects the climatology table
             clm_rows_list.append(row)
     clm_lookup = pd.DataFrame(clm_rows_list).reset_index(drop=True)
 
@@ -541,14 +594,8 @@ def process_refdes(refdes, force=False, expanded=False):
             f.write(clm_table[i])
         clm_table_rel_paths[long_name] = os.path.join("climatology_tables", tbl_filename)
 
-    def resolve_clm_table_path(params_dict):
-        inp = params_dict.get("inp", "")
-        if "salinity" in inp or inp == "practical_salinity":
-            return clm_table_rel_paths["practical_salinity"]
-        return clm_table_rel_paths["sea_water_temperature"]
-
     clm_rows = clm_lookup.copy()
-    clm_rows["climatologyTable"] = clm_rows["parameters"].apply(resolve_clm_table_path)
+    clm_rows["climatologyTable"] = clm_rows["dataset_parameter"].map(clm_table_rel_paths)
     clm_rows = clm_rows[
         ["subsite", "node", "sensor", "stream", "parameters", "climatologyTable", "source", "notes"]
     ].copy()
@@ -556,6 +603,7 @@ def process_refdes(refdes, force=False, expanded=False):
     upsert_csv(CLM_CSV, clm_rows, CLM_KEY_COLS)
 
     data.close()
+    mark_complete(refdes)
     return "done"
 
 

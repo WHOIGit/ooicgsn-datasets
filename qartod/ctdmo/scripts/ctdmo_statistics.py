@@ -48,7 +48,7 @@ RESULTS_ROOT = os.path.join(os.path.expanduser("~"), "QARTOD", "CTDMO", "results
 DATE_START   = "2014-01-01T00:00:00"
 DATE_END     = "2024-01-01T00:00:00"
 
-_QARTOD_REPO  = os.path.join(os.path.expanduser("~"), "qartod_tables")
+_QARTOD_REPO  = os.path.join(os.path.expanduser("~"), "code", "qc-lookup", "qartod", "ctdmo")
 GR_CSV        = os.path.join(_QARTOD_REPO, "ctdmo_qartod_gross_range_test_values.csv")
 CLM_CSV       = os.path.join(_QARTOD_REPO, "ctdmo_qartod_climatology_test_values.csv")
 CLM_TABLE_DIR = os.path.join(_QARTOD_REPO, "climatology_tables")
@@ -92,7 +92,7 @@ REFDES_OVERRIDES = {
         {"type": "nan",   "var": "sea_water_temperature",        "cond": "(ds['sea_water_temperature'] < 0) | (ds['sea_water_temperature'] > 20)"},
     ],
     "GI01SUMO-RII11-02-CTDMOQ014": [{"type": "where", "cond": "ds.deployment != 2"}],
-    "GI01SUMO-RII11-02-CTDMOQ16":  [{"type": "where", "cond": "ds.deployment != 2"}],
+    "GI01SUMO-RII11-02-CTDMOQ016": [{"type": "where", "cond": "ds.deployment != 2"}],
     "GI03FLMA-RI000-00-CTDMOH700": [{"type": "where", "cond": "ds.deployment != 2"}],
     "GP02HYPM-RIM01-02-CTDMOG039": [{"type": "where", "cond": "ds.deployment != 1"}],
     "GP03FLMA-RIM01-02-CTDMOG048": [{"type": "where", "cond": "(ds.time <= pd.to_datetime('2015-05')) | (ds.time >= pd.to_datetime('2015-07'))"}],

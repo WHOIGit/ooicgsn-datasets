@@ -148,8 +148,17 @@ def find_blowdowns(refdes: str, blowdown_dir: str) -> pd.DataFrame | None:
 
     Returns
     -------
-    DataFrame with columns including ``start``, ``end``, ``deployment``,
-    or ``None`` if no co-located CTDMO or blowdown file is found.
+    DataFrame with columns including ``start``, ``end``, ``deployment``
+    (empty if the CTDMO had no blowdowns), or ``None`` if there is no
+    co-located CTDMO.
+
+    Raises
+    ------
+    FileNotFoundError
+        If there is a co-located CTDMO but no blowdown file for it. Since
+        ctdmo_qartod.py always writes the file (empty when there are no
+        events), a missing file means that CTDMO hasn't been processed, and
+        silently skipping the masking would hide that.
     """
     ctdmo_refdes = find_colocated_ctdmo(refdes)
     if ctdmo_refdes is None:
@@ -158,10 +167,14 @@ def find_blowdowns(refdes: str, blowdown_dir: str) -> pd.DataFrame | None:
 
     path = os.path.join(blowdown_dir, f"{ctdmo_refdes}.blowdowns.csv")
     if not os.path.exists(path):
-        print(f"  [blowdowns] No blowdown file for {ctdmo_refdes}: {path}")
-        return None
+        raise FileNotFoundError(
+            f"No blowdown file for co-located CTDMO {ctdmo_refdes}: {path}. "
+            f"Run ctdmo_qartod.py for {ctdmo_refdes} first, or pass --skip-blowdown."
+        )
 
     blowdowns = pd.read_csv(path, parse_dates=["start", "end"])
+    if blowdowns.empty:
+        return blowdowns
     for col in ("start", "end"):
         if blowdowns[col].dt.tz is None:
             blowdowns[col] = blowdowns[col].dt.tz_localize("UTC")
