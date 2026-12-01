@@ -1,6 +1,7 @@
 # Data and results — never commit large NetCDF / CSV files
 data/
 results/
+downloads/
 !data/.gitkeep
 !results/.gitkeep
  
