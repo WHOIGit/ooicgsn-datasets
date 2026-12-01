@@ -23,7 +23,7 @@ Usage
     python ctdbp_statistics.py --batch refdes_list.txt
 
     # Run against a single refdes:
-    python ctdbp_statistics.py CP01CNSM-MFD37-03-CTDBPC000
+    python ctdbp_statistics.py CP01CNSM-MFD37-03-CTDBPD000
 
 Output (per run)
 ----------------

@@ -16,7 +16,7 @@ Usage
     python ctdbp_qartod.py --batch refdes_list.txt
 
     # Process a single refdes:
-    python ctdbp_qartod.py CP01CNSM-MFD37-03-CTDBPC000
+    python ctdbp_qartod.py CP01CNSM-MFD37-03-CTDBPD000
 
     # Re-process even if results already exist:
     python ctdbp_qartod.py --batch refdes_list.txt --force

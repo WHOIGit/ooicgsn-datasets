@@ -29,7 +29,7 @@ folders are git-ignored.
 | Instrument | Batch scripts | Notebooks |
 |------------|---------------|-----------|
 | ADCP  | – | `ADCP`, `ADCP_QC`, `Sidelobe_example` |
-| CTDBP | `ctdbp_qartod.py`, `ctdbp_statistics.py`, `harvest_ctdbp.py` | `CTDBP`, `CTDBP_cleaned`, `Flatline_test` |
+| CTDBP | `ctdbp_download.py`, `ctdbp_qartod.py`, `ctdbp_statistics.py`, `harvest_ctdbp.py` | `CTDBP`, `CTDBP_cleaned`, `Flatline_test` |
 | CTDMO | `ctdmo_download.py`, `ctdmo_qartod.py`, `ctdmo_statistics.py`, `blowdown_detection.py` | – |
 | DOSTA | `dosta_download.py`, `dosta_qartod.py`, `blowdown.py`, `sampling_lookup.py` | `DOSTA` |
 | FDCHP | – | `FDCHP` |
@@ -68,8 +68,9 @@ under `~`:
 
 ### Known gaps
 
-- `ctdbp_download.py` is missing. `ctdbp_qartod.py` expects its output in
-  `~/QARTOD/CTDBP/downloads/`.
+- `ctdbp_download.py` was lost during the move into this repo and has been
+  rebuilt from `ctdbp/notebooks/CTDBP_cleaned.ipynb` and `ctdmo_download.py`.
+  It hasn't been run against live data yet.
 - There is no `dosta_statistics.py` yet.
 - `dosta/scripts/refdes_list.txt` is an empty template.
 - `dosta_download.py` reads `../data/CGSN_Sampling_Lookup.xlsx`, which is not
