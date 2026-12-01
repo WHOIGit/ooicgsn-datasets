@@ -1,0 +1,3 @@
+# DOSTA reference designator batch file
+# Comment out or delete lines you don't want to process.
+# Lines starting with # and blank lines are ignored.

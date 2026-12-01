@@ -233,41 +233,143 @@ def _dedup_and_squeeze(ds):
     return ds.isel(time=index)
 
 
+_QARTOD_EXECUTED_WIDTH_ATTR = '_qartod_executed_str_width'
+
+
+def _encode_qartod_executed(ds):
+    """
+    OOI's *_qartod_executed variables (e.g.
+    'estimated_oxygen_concentration_qartod_executed') name which QARTOD
+    tests ran, as a short digit-string (dtype <U2 or similar, values like
+    '11', '31') -- a record of which tests were applied, not a severity
+    code. As a string, this would be dropped by _keep_relevant_vars() and
+    can't be resampled the way the rest of the pipeline expects numeric
+    data to be. Convert to int here, recording the original string width
+    as an attribute so _decode_qartod_executed() can restore it exactly
+    (e.g. '11' -> 11 -> '11', not '11' -> 11 -> '1').
+    """
+    for v in list(ds.data_vars):
+        if not v.endswith('_qartod_executed') or ds[v].dtype.kind not in ('U', 'S'):
+            continue
+        vals = ds[v].values
+        width = max((len(s) for s in np.unique(vals)), default=1)
+        attrs = dict(ds[v].attrs)
+        attrs[_QARTOD_EXECUTED_WIDTH_ATTR] = width
+        ds = ds.drop_vars(v)
+        ds[v] = ('time', vals.astype('int64'))
+        ds[v].attrs = attrs
+    return ds
+
+
+def _decode_qartod_executed(ds):
+    """
+    Reverse _encode_qartod_executed(): convert the *_qartod_executed
+    integer columns it produced back into zero-padded strings matching
+    the original format, using the width recorded at encode time. No-op
+    for anything that wasn't encoded by us.
+    """
+    for v in list(ds.data_vars):
+        width = ds[v].attrs.get(_QARTOD_EXECUTED_WIDTH_ATTR)
+        if width is None:
+            continue
+        vals = ds[v].values
+        as_str = np.array([
+            str(int(x)).zfill(width) if np.isfinite(x) else '' for x in vals
+        ])
+        attrs = {k: v2 for k, v2 in ds[v].attrs.items() if k != _QARTOD_EXECUTED_WIDTH_ATTR}
+        ds = ds.drop_vars(v)
+        ds[v] = ('time', as_str)
+        ds[v].attrs = attrs
+    return ds
+
+
+def _keep_relevant_vars(ds):
+    """
+    Keep only plain 1-D, numeric, time-indexed variables -- drop anything
+    else (string/object metadata like serial_number or provenance, fixed-
+    length character arrays like dcl_controller_timestamp, multi-
+    dimensional arrays like a per-test QC results array, etc).
+
+    None of that is used anywhere downstream of this pipeline --
+    dosta_qartod.py only needs the oxygen variables, deployment, and
+    depth (for WFP) -- and trying to carry it through resampling and
+    merging is what kept causing crashes one variable at a time (can't
+    median a string, can't linearly interpolate a string, a 2-D array
+    can't round-trip through to_dataframe(), etc). Filtering once, here,
+    before any of that happens is simpler and more robust than adding
+    special-case handling at every downstream step.
+    """
+    keep = [v for v in ds.data_vars
+            if ds[v].dims == ('time',) and np.issubdtype(ds[v].dtype, np.number)]
+    dropped = [v for v in ds.data_vars if v not in keep]
+    if dropped:
+        print(f"  Dropping non-numeric/multi-dimensional variable(s) not needed "
+              f"downstream: {dropped}")
+    return ds[keep]
+
+
 def _resample_stream(ds, resample_time):
     """
-    Median-resample a single stream's dataset onto resample_time-minute
-    bins. This is the burst resampling, happening per-stream right after
+    Resample a single stream's dataset onto resample_time-minute bins.
+    This is the burst resampling, happening per-stream right after
     loading -- BEFORE any cross-stream merging -- instead of after merging
     all streams' full-resolution data together. The expensive merge step
     downstream then operates on the much smaller, already-binned data
     instead of the full-resolution raw data from all streams combined.
 
-    Goes through pandas rather than xarray's native .resample().median():
-    benchmarked on a 1M-point/8-variable dataset, xarray's median took
-    ~20-26s while mean on the identical binning took ~0.1s -- the binning
-    itself isn't the bottleneck, xarray's reduction machinery just has no
-    streaming/incremental algorithm for median (unlike mean/sum) and falls
-    back to a much slower generic path. pandas' resample/groupby median is
-    a highly optimized Cython implementation: ~45x faster in the same
+    Most columns are median-resampled, going through pandas rather than
+    xarray's native .resample().median(): benchmarked on a 1M-point/8-
+    variable dataset, xarray's median took ~20-26s while mean on the
+    identical binning took ~0.1s -- the binning itself isn't the
+    bottleneck, xarray's reduction machinery just has no streaming/
+    incremental algorithm for median (unlike mean/sum) and falls back to
+    a much slower generic path. pandas' resample/groupby median is a
+    highly optimized Cython implementation: ~45x faster in the same
     benchmark, with output verified bit-identical (values, NaN positions,
     bin edges, dtype promotion) against the xarray result it replaces.
 
-    Only valid for purely time-indexed (1-D) data, which DOSTA (and CTD-
-    family instruments generally) are -- a variable with an extra
-    dimension beyond time wouldn't round-trip through to_dataframe()/
-    from_dataframe() correctly.
+    *_qc_results/*_qartod_results (the QC/QARTOD severity flags: 1=pass,
+    3=suspect, 4=fail, ...) are NOT median-resampled -- median doesn't
+    have a meaningful correspondence to "the flag for the value that
+    became this burst's median": for an odd-sized burst the median value
+    does come from one specific raw sample (so its specific flag could in
+    principle be looked up), but for an even-sized burst the "median" is
+    an average of the two middle samples with no single flag to point to
+    at all. Rather than chase an exact correspondence that isn't always
+    even well-defined, these use the conventional QARTOD rollup instead:
+    MAX (worst case) -- if any sample in the burst raised a concern, the
+    burst's flag reflects that, which is both safer (never silently
+    averages away a bad flag) and well-defined for every burst size.
+
+    *_qc_executed/*_qartod_executed (which tests ran -- informational,
+    not a severity ordering) use FIRST instead, since there's no
+    "worst case" notion for "which tests were configured to run".
     """
     itime = '{:d}min'.format(resample_time)
     btime = int(resample_time / 2)
 
-    # Scalar/non-time coordinates (e.g. lat/lon) need to be re-promoted to
-    # coordinates after the pandas round-trip -- to_dataframe() flattens
-    # them into ordinary columns.
+    # Scalar coordinates (e.g. lat/lon) survive _keep_relevant_vars() since
+    # they're not data variables, but to_dataframe()/from_dataframe() below
+    # would otherwise demote them to ordinary data variables -- re-promote
+    # them back afterward.
     extra_coords = [c for c in ds.coords if c != 'time']
 
     df = ds.to_dataframe()
     df.index = df.index + pd.Timedelta(minutes=btime)
-    resampled = df.resample(itime).median()
+    rs = df.resample(itime)
+
+    flag_cols = [c for c in df.columns if c.endswith(('_qc_results', '_qartod_results'))]
+    info_cols = [c for c in df.columns if c.endswith(('_qc_executed', '_qartod_executed'))]
+    median_cols = [c for c in df.columns if c not in flag_cols and c not in info_cols]
+
+    parts = []
+    if median_cols:
+        parts.append(rs[median_cols].median())
+    if flag_cols:
+        parts.append(rs[flag_cols].max())
+    if info_cols:
+        parts.append(rs[info_cols].first())
+    resampled = pd.concat(parts, axis=1) if len(parts) > 1 else parts[0]
 
     avg = xr.Dataset.from_dataframe(resampled)
     avg = avg.rename({resampled.index.name: 'time'})
@@ -279,7 +381,13 @@ def _resample_stream(ds, resample_time):
         if v == 'time':
             continue
         if avg[v].dtype != ds[v].dtype:
-            avg[v] = avg[v].astype(ds[v].dtype)
+            # Casting NaN into an integer dtype is undefined and silently
+            # produces garbage (NaN->uint8 gives 0, NaN->int32 gives
+            # -2147483648) rather than raising or preserving it -- if any
+            # bin had zero samples and came out NaN, only cast back to the
+            # original (likely integer) dtype when there's no NaN to lose.
+            if not np.issubdtype(ds[v].dtype, np.integer) or not bool(avg[v].isnull().any()):
+                avg[v] = avg[v].astype(ds[v].dtype)
         avg[v].attrs = ds[v].attrs
     return avg
 
@@ -317,7 +425,13 @@ def _merge_resampled(sources, resample_time):
         if v == 'time':
             continue
         if avg[v].dtype != ds[v].dtype:
-            avg[v] = avg[v].astype(ds[v].dtype)
+            # Casting NaN into an integer dtype is undefined and silently
+            # produces garbage (NaN->uint8 gives 0, NaN->int32 gives
+            # -2147483648) rather than raising or preserving it -- if any
+            # bin had zero samples and came out NaN, only cast back to the
+            # original (likely integer) dtype when there's no NaN to lose.
+            if not np.issubdtype(ds[v].dtype, np.integer) or not bool(avg[v].isnull().any()):
+                avg[v] = avg[v].astype(ds[v].dtype)
         avg[v].attrs = ds[v].attrs
 
     avg['time'].attrs = dict({'long_name': 'Time', 'standard_name': 'time', 'axis': 'T'})
@@ -339,6 +453,8 @@ def _load_one_stream(site, node, sensor, refdes, method, stream, processor, resa
         print(f"    WARNING: no data for {method}/{stream}, skipping.")
         return None
     ds = processor(ds)
+    ds = _encode_qartod_executed(ds)
+    ds = _keep_relevant_vars(ds)
     ds = _dedup_and_squeeze(ds)
     if resample_time:
         ds = _resample_stream(ds, resample_time)
@@ -407,6 +523,8 @@ def download_and_combine(refdes):
     else:
         print("  Combining streams (no resampling -- WFP-hosted, preserving depth profile) ...")
         data = combine_datasets(results["tele"], results["host"], results["inst"], None)
+
+    data = _decode_qartod_executed(data)
 
     print(f"  Combined dataset: {data.dims}")
     return data

@@ -8,7 +8,8 @@ applies annotation QC, computes thresholds, upserts the master lookup CSVs,
 and saves figures locally.
 
 Run dosta_download.py first to download the data.
-Run dosta_statistics.py afterwards to validate the computed thresholds.
+There is no dosta_statistics.py yet; ctdbp_statistics.py / ctdmo_statistics.py
+show the pattern for validating the computed thresholds.
 
 Differences from the ctdbp_qartod.py / ctdmo_qartod.py pattern
 ----------------------------------------------------------------
@@ -26,10 +27,17 @@ Differences from the ctdbp_qartod.py / ctdmo_qartod.py pattern
   discovers the real stream names via M2M, and `get_stream_native_map()`
   resolves the actual particleKey per (stream, parameter) from M2M metadata
   rather than guessing a single hard-coded name.
-- Climatology is computed without depth-binning (zinp="None") even for
-  WFP-hosted DOSTA, matching the simplified, non-depth-binned convention
-  used for CTDBP/CTDMO. If you need real depth-binned climatology for the
-  profiler-mounted DOSTAs, that would need to be added separately.
+- Climatology depth-binning depends on host type: WFP-hosted DOSTA uses
+  real depth bins (WOA standard bins, filtered to the data's own depth
+  range) with zinp="depth", since it profiles through the water column.
+  Solo/CTDBP-hosted (fixed-depth) DOSTA uses no depth-binning (zinp="None"),
+  matching the CTDBP/CTDMO convention, since the sensor sits at one place
+  on the mooring and there's no depth axis to bin against.
+- Blowdown events aren't detected from DOSTA's own data (it doesn't carry
+  the pressure-spike signature) -- they're detected once on the co-located
+  CTDMO (by ctdmo_qartod.py) and the same time windows are masked here via
+  find_colocated_ctdmo()/find_blowdowns()/add_blowdowns(). Disable with
+  --skip-blowdown if BLOWDOWN_DIR isn't populated yet in your environment.
 
 Usage
 -----
@@ -53,6 +61,8 @@ Output
     {CLM_CSV}  (upserted in place)
 """
 
+from __future__ import annotations
+
 import argparse
 import ast
 import io
@@ -73,23 +83,31 @@ import xarray as xr
 from ooinet import M2M
 from ooi_data_explorations.common import get_annotations, add_annotation_qc_flags
 from ooi_data_explorations.qartod.qc_processing import (
-    process_gross_range, process_climatology,
+    process_gross_range, process_climatology, woa_standard_bins,
     ANNO_HEADER, CLM_HEADER, GR_HEADER,
 )
 from ioos_qc.qartod import climatology_test, ClimatologyConfig
+
+# Blowdown detection (mooring-wide events, detected once on a co-located
+# CTDMO and reused here) lives in blowdown.py so other instruments can share
+# the same co-located-CTDMO matching logic.
+from blowdown import find_colocated_ctdmo, find_blowdowns, add_blowdowns
 
 # ── Configuration ─────────────────────────────────────────────────────────────
 BATCH_FILE   = "refdes_list.txt"
 DOWNLOAD_DIR = os.path.join(os.path.expanduser("~"), "QARTOD", "DOSTA", "downloads")
 RESULTS_ROOT = os.path.join(os.path.expanduser("~"), "QARTOD", "DOSTA", "results")
-BLOWDOWN_DIR = os.path.join(os.path.expanduser("~"), "QARTOD", "CTDMO", "results", "blowdowns")
 DATE_START   = "2014-01-01T00:00:00"
-DATE_END     = "2026-01-01T00:00:00"
+DATE_END     = "2024-01-01T00:00:00"
 
 _QARTOD_REPO  = os.path.join(os.path.expanduser("~"), "code", "qc-lookup", "qartod", "dosta")
 GR_CSV        = os.path.join(_QARTOD_REPO, "dosta_qartod_gross_range_test_values.csv")
 CLM_CSV       = os.path.join(_QARTOD_REPO, "dosta_qartod_climatology_test_values.csv")
 CLM_TABLE_DIR = os.path.join(_QARTOD_REPO, "climatology_tables")
+
+# Directory containing the pre-computed {ctdmo_refdes}.blowdowns.csv files
+# written by ctdmo_qartod.py (its RESULTS_ROOT/blowdowns).
+BLOWDOWN_DIR = os.path.join(os.path.expanduser("~"), "QARTOD", "CTDMO", "results", "blowdowns")
 
 # CF-ish names used in the combined dataset — passed to process_gross_range /
 # process_climatology and used for figure generation. All three share the
@@ -174,18 +192,24 @@ def get_stream_native_map(refdes):
 
 def get_pressure_for_zinp(ds):
     """
-    Return a pressure-like DataArray to use as the zinp argument for
-    climatology_test. DOSTA's co-located pressure variable is named
-    "sea_water_pressure" on solo/CTDBP-hosted streams but "seawater_pressure"
-    (no underscore) on WFP-hosted streams; some solo streams may have
-    neither. Since climatology here is computed without depth-binning
-    (zspan always covers [0, 5000]), any value works as a placeholder when
-    no real pressure variable is available.
+    Placeholder zinp DataArray for climatology_test() on fixed-depth DOSTA
+    (solo/CTDBP-hosted), where climatology is computed without depth-binning
+    (zspan always covers the full sensor range, so the actual zinp values
+    passed in don't affect which bin a sample falls in). WFP-hosted DOSTA
+    uses the real "depth" coordinate instead -- see process_refdes().
+    DOSTA's co-located pressure variable is named "sea_water_pressure" on
+    solo/CTDBP-hosted streams but "seawater_pressure" (no underscore) on
+    WFP-hosted streams; some solo streams may have neither, in which case
+    zeros are used since any value works as a placeholder here.
     """
     for cand in ("sea_water_pressure", "seawater_pressure"):
         if cand in ds.variables:
             return ds[cand]
     return xr.DataArray(np.zeros(ds.dims["time"]), dims=["time"], coords={"time": ds["time"]})
+
+
+# Blowdown detection -- find_colocated_ctdmo()/find_blowdowns()/add_blowdowns()
+# -- lives in blowdown.py now; see the import at the top of this file.
 
 
 def get_source_string(refdes):
@@ -212,17 +236,43 @@ def round_clm_table(csv_str, n=4):
     return df.to_csv()
 
 
+def _row_identity_key(df, key_cols):
+    """
+    Build a stable per-row identity key for upsert matching.
+
+    For the 'parameters' column specifically, only 'inp' (the parameter
+    name) is used -- not the full dict -- since 'tinp'/'zinp' are test
+    *configuration* details that can legitimately change between runs
+    (e.g. adding depth-binning for WFP-hosted DOSTA flips zinp from "None"
+    to "depth") without that being a different logical row. Keying on the
+    full stringified dict would treat any such config change as a brand
+    new row instead of an update to the existing one, silently duplicating
+    every row whose tinp/zinp changed.
+    """
+    def extract_inp(v):
+        d = v if isinstance(v, dict) else None
+        if d is None:
+            try:
+                parsed = ast.literal_eval(v)
+                d = parsed if isinstance(parsed, dict) else None
+            except (ValueError, SyntaxError, TypeError):
+                d = None
+        return str(d["inp"]) if d and "inp" in d else str(v)
+
+    parts = []
+    for col in key_cols:
+        parts.append(df[col].apply(extract_inp) if col == "parameters" else df[col].astype(str))
+    return pd.concat(parts, axis=1).agg("|".join, axis=1)
+
+
 def upsert_csv(csv_path, new_rows_df, key_cols):
     """Overwrite matched rows in place; append unmatched rows at the end."""
-    def make_key(df):
-        return df[key_cols].astype(str).agg("|".join, axis=1)
-
     new_rows_reset = new_rows_df.reset_index(drop=True)
-    new_keys       = make_key(new_rows_reset)
+    new_keys       = _row_identity_key(new_rows_reset, key_cols)
 
     if os.path.exists(csv_path):
-        existing      = pd.read_csv(csv_path)
-        existing_keys = make_key(existing).reset_index(drop=True)
+        existing      = pd.read_csv(csv_path, dtype=str, keep_default_na=False)
+        existing_keys = _row_identity_key(existing, key_cols).reset_index(drop=True)
         updated       = existing.copy()
         n_replaced = n_appended = 0
         for i, nkey in enumerate(new_keys):
@@ -235,6 +285,17 @@ def upsert_csv(csv_path, new_rows_df, key_cols):
                 n_appended += 1
         print(f"  {os.path.basename(csv_path)}: updated {n_replaced} row(s) in place, "
               f"appended {n_appended} new row(s).")
+
+        # Self-healing: collapse any rows that already share an identity key
+        # (e.g. leftover duplicates from before this key fix existed),
+        # keeping the last occurrence of each since newly-appended/replaced
+        # rows from *this* run are the most likely to be current.
+        updated_keys = _row_identity_key(updated, key_cols)
+        dupe_mask = updated_keys.duplicated(keep="last")
+        if dupe_mask.any():
+            print(f"  {os.path.basename(csv_path)}: dropping {int(dupe_mask.sum())} stale "
+                  f"duplicate row(s) sharing an identity key with a newer row.")
+            updated = updated[~dupe_mask].reset_index(drop=True)
     else:
         updated = new_rows_df.copy()
         print(f"  {os.path.basename(csv_path)}: created new file with {len(new_rows_df)} row(s).")
@@ -247,16 +308,43 @@ def save_figure(fig, path):
     plt.close(fig)
 
 
+def _robust_ylim(values, fail_span):
+    """
+    Percentile-based y-limits, clamped to fail_span as a hard backstop.
+
+    mean +/- N*std is extremely sensitive to a handful of extreme outliers
+    (e.g. an uncorrected fill-value spike or a calibration glitch) -- a few
+    bad points can inflate std enormously and blow the axis out to where
+    the actual data is squashed into an unreadable sliver. The 1st/99th
+    percentile of the data is far more robust to that, and clamping to
+    fail_span (the sensor's own physical range) puts a hard ceiling on how
+    wide the axis can ever get regardless of how contaminated the data is.
+    """
+    finite = np.asarray(values)
+    finite = finite[np.isfinite(finite)]
+    if finite.size:
+        ylo, yhi = np.nanpercentile(finite, [1, 99])
+        span = yhi - ylo
+        pad  = span * 0.1 if span > 0 else max(abs(yhi), 1.0) * 0.1
+        ylo, yhi = ylo - pad, yhi + pad
+    else:
+        ylo, yhi = fail_span
+
+    ylo = max(ylo, fail_span[0])
+    yhi = min(yhi, fail_span[1])
+    if ylo >= yhi:
+        ylo, yhi = fail_span
+    return ylo, yhi
+
+
 def plot_gross_range(data, var, suspect_span, fail_span):
     fig, ax = plt.subplots(figsize=(15, 10))
-    ymed = float(data[var].mean())
-    ystd = float(data[var].std())
     qf3, = np.where((data[var] < suspect_span[0]) | (data[var] > suspect_span[1]))
     ax.plot(data["time"], data[var], marker=".", linestyle="", label="Data")
     ax.plot(data["time"][qf3], data[var][qf3], marker=".", linestyle="", color="yellow", label="Suspect")
     ax.fill_between(data["time"], suspect_span[0], suspect_span[1],
                     color="tab:red", alpha=0.3, label="Suspect Span")
-    ax.set_ylim((ymed - 5 * ystd, ymed + 5 * ystd))
+    ax.set_ylim(_robust_ylim(data[var].values, fail_span))
     ax.set_ylabel(data[var].attrs.get("standard_name", var))
     ax.grid()
     ax.legend()
@@ -264,7 +352,7 @@ def plot_gross_range(data, var, suspect_span, fail_span):
     return fig, ax
 
 
-def plot_climatology(data, var, clm_table_str, fail_span):
+def plot_climatology(data, var, clm_table_str, fail_span, zinp):
     clm = pd.read_csv(io.StringIO(clm_table_str), index_col=0)
     clm = clm.applymap(ast.literal_eval) if hasattr(clm, "applymap") else clm.map(ast.literal_eval)
     for col in clm.columns:
@@ -285,7 +373,7 @@ def plot_climatology(data, var, clm_table_str, fail_span):
             c.add(tspan=[tspan, tspan], vspan=[vmin, vmax],
                   fspan=fail_span, zspan=[pmin, pmax], period="month")
 
-    clm_results = climatology_test(c, inp=data[var], tinp=data["time"], zinp=get_pressure_for_zinp(data))
+    clm_results = climatology_test(c, inp=data[var], tinp=data["time"], zinp=zinp)
 
     fig, ax = plt.subplots(figsize=(15, 10))
     ax.hlines(monthly_avg, dstart, dend, color="black")
@@ -295,8 +383,7 @@ def plot_climatology(data, var, clm_table_str, fail_span):
     ax.plot(data.time, data[var], marker=".", linestyle="", color="tab:blue", label="Observations")
     mask = (clm_results == 3)
     ax.plot(data["time"][mask], data[var][mask], marker=".", linestyle="", color="yellow", label="QC Flag 3")
-    yavg, ystd = float(np.mean(data[var])), float(np.std(data[var]))
-    ax.set_ylim((yavg - 5 * ystd, yavg + 5 * ystd))
+    ax.set_ylim(_robust_ylim(data[var].values, fail_span))
     ax.set_ylabel(var)
     ax.grid()
     ax.legend()
@@ -306,7 +393,7 @@ def plot_climatology(data, var, clm_table_str, fail_span):
 
 # ── Per-refdes processing ─────────────────────────────────────────────────────
 
-def process_refdes(refdes, force=False, expanded=False):
+def process_refdes(refdes, force=False, expanded=False, skip_blowdown=False):
     """Run the full QARTOD pipeline for one reference designator."""
     site, node, sensor = refdes.split("-", 2)
     streams = get_streams(refdes)
@@ -349,6 +436,17 @@ def process_refdes(refdes, force=False, expanded=False):
 
     _, unique_idx = np.unique(data["time"], return_index=True)
     data = data.isel(time=unique_idx).sel(time=slice(DATE_START, DATE_END))
+
+    # ── Blowdown filtering (via co-located CTDMO) ─────────────────────────────
+    if skip_blowdown:
+        print("  Skipping blowdown filtering (--skip-blowdown).")
+    else:
+        blowdown_flag = add_blowdowns(data, refdes, BLOWDOWN_DIR)
+        n_blowdown = int(blowdown_flag.sum())
+        if n_blowdown:
+            print(f"  Flagging {n_blowdown} sample(s) inside CTDMO-detected blowdown event(s).")
+        data["blowdown_flag"] = (("time",), blowdown_flag)
+        data = data.where(data["blowdown_flag"] != 1)
 
     if refdes in REFDES_OVERRIDES:
         cond_str = REFDES_OVERRIDES[refdes]["cond"]
@@ -412,19 +510,54 @@ def process_refdes(refdes, force=False, expanded=False):
             gr_rows[col] = gr_rows[col].astype(str)
 
     # ── Climatology ───────────────────────────────────────────────────────────
+    # WFP-hosted DOSTA gets real depth-binned climatology (zinp="depth");
+    # solo/CTDBP-hosted (fixed-depth) DOSTA does not (zinp="None") -- the
+    # sensor sits at one place on the mooring, so there's no depth axis to
+    # bin against.
+    is_wfp = any("wfp" in s for s in streams)
+    depth_bins = None
+    if is_wfp:
+        if "depth" in data.variables:
+            bins = woa_standard_bins()
+            pmin, pmax = float(data["depth"].min()), float(data["depth"].max())
+            bins = bins[(bins[:, 1] >= pmin) & (bins[:, 0] <= pmax)]
+            if bins.size:
+                depth_bins = bins
+                print(f"  WFP-hosted: {len(depth_bins)} depth bin(s) spanning "
+                      f"[{depth_bins[0][0]:.0f}, {depth_bins[-1][1]:.0f}] m for climatology.")
+            else:
+                print(f"  WARNING: WFP depth range [{pmin:.0f}, {pmax:.0f}] m didn't overlap "
+                      f"any WOA standard bin; falling back to non-depth-binned climatology.")
+        else:
+            print("  WARNING: WFP-hosted but no 'depth' variable found; falling back to "
+                  "non-depth-binned climatology.")
+
+    zinp_value = "depth" if depth_bins is not None else "None"
+    zinp_da    = data["depth"] if depth_bins is not None else get_pressure_for_zinp(data)
+
     clm_lookup, clm_table = process_climatology(
         data, present_params, present_ranges,
-        site=site, node=node, sensor=sensor)
+        site=site, node=node, sensor=sensor, depth_bins=depth_bins)
 
     if clm_lookup.empty:
         clm_rows = pd.DataFrame()
     else:
         clm_table = [round_clm_table(t) for t in clm_table]
 
+        # With depth_bins, process_climatology returns one clm_lookup row per
+        # (parameter, depth bin) but only one COMBINED table string per
+        # parameter (all bins concatenated into a single multi-row CSV) --
+        # collapse back to one representative lookup row per parameter
+        # (climatologyTable/parameters are identical across that parameter's
+        # bin-rows) so it lines up 1:1 with clm_table by position again.
+        clm_lookup["_inp"] = clm_lookup["parameters"].apply(lambda p: p["inp"])
+        clm_lookup = (clm_lookup.drop_duplicates(subset="_inp", keep="first")
+                                 .drop(columns="_inp").reset_index(drop=True))
+        present_clm_params = clm_lookup["parameters"].apply(lambda p: p["inp"]).tolist()
+
         # Generate figures now, while inp names still match the dataset CF names
-        for index in clm_lookup.index:
-            parameter = clm_lookup.loc[index, "parameters"]["inp"]
-            fig, ax   = plot_climatology(data, parameter, clm_table[index % len(clm_table)], fail_span=[0, 500])
+        for i, parameter in enumerate(present_clm_params):
+            fig, ax = plot_climatology(data, parameter, clm_table[i], fail_span=[0, 500], zinp=zinp_da)
             ax.set_title(f"{refdes} — {parameter}")
             save_figure(fig, os.path.join(clm_fig_dir, f"{refdes}.{parameter}.png"))
 
@@ -440,7 +573,7 @@ def process_refdes(refdes, force=False, expanded=False):
                 if native_name is None:
                     continue
                 row               = clm_template.loc[cf_name].copy()
-                row["parameters"] = {"inp": native_name, "tinp": "time", "zinp": "None"}
+                row["parameters"] = {"inp": native_name, "tinp": "time", "zinp": zinp_value}
                 row["stream"]     = stream
                 clm_rows_list.append(row)
         clm_lookup = pd.DataFrame(clm_rows_list).reset_index(drop=True)
@@ -449,7 +582,6 @@ def process_refdes(refdes, force=False, expanded=False):
         #    all streams' lookup rows for that parameter) ────────────────────
         os.makedirs(CLM_TABLE_DIR, exist_ok=True)
         clm_table_rel_paths = {}
-        present_clm_params = [p for p in TEST_PARAMETERS if p in clm_template.index]
         for i, long_name in enumerate(present_clm_params):
             tbl_filename = f"{refdes}-{long_name}.csv"
             tbl_path     = os.path.join(CLM_TABLE_DIR, tbl_filename)
@@ -497,6 +629,9 @@ def main():
                         help="Reprocess even if results already exist")
     parser.add_argument("--expanded", action="store_true",
                         help="Use expanded (5 sigma) gross range limits instead of standard (3 sigma)")
+    parser.add_argument("--skip-blowdown", action="store_true",
+                        help="Don't mask CTDMO-detected blowdown windows (e.g. if BLOWDOWN_DIR "
+                             "isn't set up yet for your environment)")
     args = parser.parse_args()
 
     if args.batch:
@@ -517,7 +652,8 @@ def main():
     for n, refdes in enumerate(targets, 1):
         print(f"\n[{n}/{total}] {refdes}")
         try:
-            status = process_refdes(refdes, force=args.force, expanded=args.expanded)
+            status = process_refdes(refdes, force=args.force, expanded=args.expanded,
+                                    skip_blowdown=args.skip_blowdown)
         except Exception:
             print(f"  ERROR:")
             traceback.print_exc()
