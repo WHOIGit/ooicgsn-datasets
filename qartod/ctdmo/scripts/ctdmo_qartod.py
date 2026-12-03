@@ -230,11 +230,22 @@ def apply_overrides(data, refdes):
     return data
 
 
+def _plain_number(v, n=4):
+    """
+    Return v as a plain Python int/float rounded to n places. NumPy 2 scalars
+    stringify as "np.float64(1.0)", which would end up in the qcConfig text and
+    break ast.literal_eval for everything that reads the lookup tables back.
+    Whole numbers stay ints so existing rows (e.g. fail_span [0, 9]) don't change.
+    """
+    v = v.item() if hasattr(v, "item") else v
+    return v if isinstance(v, int) else round(float(v), n)
+
+
 def round_gr_qcconfig(qcconfig, n=4):
     qc = qcconfig.copy()
     gr = qc["qartod"]["gross_range_test"]
-    gr["suspect_span"] = [round(v, n) for v in gr["suspect_span"]]
-    gr["fail_span"]    = [round(v, n) for v in gr["fail_span"]]
+    gr["suspect_span"] = [_plain_number(v, n) for v in gr["suspect_span"]]
+    gr["fail_span"]    = [_plain_number(v, n) for v in gr["fail_span"]]
     return qc
 
 
@@ -510,6 +521,11 @@ def process_refdes(refdes, force=False, expanded=False):
     gr_lookup = process_gross_range(data, TEST_PARAMETERS, limits,
                                     site=site, node=node, sensor=sensor,
                                     expanded=expanded)
+    # ooi_data_explorations' process_gross_range names this column "parameter"
+    # (singular, per its GR_HEADER), while process_climatology and the qc-lookup
+    # CSVs use "parameters". Normalize once so the code below can rely on
+    # "parameters" whichever library version is installed.
+    gr_lookup = gr_lookup.rename(columns={"parameter": "parameters"})
     gr_lookup["qcConfig"] = gr_lookup["qcConfig"].apply(round_gr_qcconfig)
 
     # Override pressure suspect span from deployment depths
@@ -592,7 +608,7 @@ def process_refdes(refdes, force=False, expanded=False):
         tbl_path     = os.path.join(CLM_TABLE_DIR, tbl_filename)
         with open(tbl_path, "w") as f:
             f.write(clm_table[i])
-        clm_table_rel_paths[long_name] = os.path.join("climatology_tables", tbl_filename)
+        clm_table_rel_paths[long_name] = f"climatology_tables/{tbl_filename}"  # "/" regardless of OS
 
     clm_rows = clm_lookup.copy()
     clm_rows["climatologyTable"] = clm_rows["dataset_parameter"].map(clm_table_rel_paths)
